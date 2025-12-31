@@ -615,17 +615,61 @@ pub async fn start_session(
         .await
         .map_err(|e| format!("Failed to request session: {}", e))?;
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        log::error!("CloudMatch request failed: {} - {}", status, body);
-
-        return Err(format!("Session request failed: {} - {}", status, body));
-    }
-
-    // First get raw text to debug
+    // Get response text for parsing regardless of status
+    let status = response.status();
     let response_text = response.text().await
         .map_err(|e| format!("Failed to read response: {}", e))?;
+    
+    // If not successful, try to parse error response for session conflict info
+    if !status.is_success() {
+        log::error!("CloudMatch request failed: {} - {}", status, &response_text[..std::cmp::min(500, response_text.len())]);
+        
+        // Try to parse the error response to extract session conflict details
+        if let Ok(api_response) = serde_json::from_str::<CloudMatchApiResponse>(&response_text) {
+            let error_desc = api_response.request_status.status_description
+                .unwrap_or_else(|| "Unknown error".to_string());
+            let unified_code = api_response.request_status.unified_error_code;
+            
+            // Check if this is a session limit/conflict error (403 or unified error code indicating session limit)
+            // Common session limit codes: 403, 409, or status descriptions containing "session"
+            let is_session_conflict = status.as_u16() == 403 
+                || unified_code == 403 
+                || unified_code == 409
+                || error_desc.to_lowercase().contains("session")
+                || error_desc.to_lowercase().contains("limit");
+            
+            if is_session_conflict {
+                log::warn!("Session conflict detected. Unified code: {}, Description: {}", unified_code, error_desc);
+                
+                // Check if there are existing sessions in the response
+                if let Some(other_sessions) = api_response.other_user_sessions {
+                    if !other_sessions.is_empty() {
+                        log::info!("Found {} existing sessions in error response", other_sessions.len());
+                        return Err(format!("SESSION_CONFLICT: {} (code: {}, unified: {}) - {} existing sessions",
+                            error_desc,
+                            api_response.request_status.status_code,
+                            unified_code,
+                            other_sessions.len()));
+                    }
+                }
+                
+                // Session conflict but no session details in response
+                return Err(format!("SESSION_LIMIT: {} (code: {}, unified: {})",
+                    error_desc,
+                    api_response.request_status.status_code,
+                    unified_code));
+            }
+            
+            // Other API error
+            return Err(format!("CloudMatch error: {} (code: {}, unified: {})",
+                error_desc,
+                api_response.request_status.status_code,
+                unified_code));
+        }
+        
+        // Failed to parse as API response, return raw error
+        return Err(format!("Session request failed: {} - {}", status, &response_text[..std::cmp::min(200, response_text.len())]));
+    }
 
     log::debug!("CloudMatch response length: {} bytes", response_text.len());
 
@@ -636,10 +680,38 @@ pub async fn start_session(
     if api_response.request_status.status_code != 1 {
         let error_desc = api_response.request_status.status_description
             .unwrap_or_else(|| "Unknown error".to_string());
+        let unified_code = api_response.request_status.unified_error_code;
+        
+        // Check if this is a session limit error even with 200 status
+        let is_session_conflict = unified_code == 403 
+            || unified_code == 409
+            || error_desc.to_lowercase().contains("session")
+            || error_desc.to_lowercase().contains("limit");
+        
+        if is_session_conflict {
+            log::warn!("Session conflict in API response. Unified code: {}, Description: {}", unified_code, error_desc);
+            
+            if let Some(other_sessions) = api_response.other_user_sessions {
+                if !other_sessions.is_empty() {
+                    log::info!("Found {} existing sessions in API response", other_sessions.len());
+                    return Err(format!("SESSION_CONFLICT: {} (code: {}, unified: {}) - {} existing sessions",
+                        error_desc,
+                        api_response.request_status.status_code,
+                        unified_code,
+                        other_sessions.len()));
+                }
+            }
+            
+            return Err(format!("SESSION_LIMIT: {} (code: {}, unified: {})",
+                error_desc,
+                api_response.request_status.status_code,
+                unified_code));
+        }
+        
         return Err(format!("CloudMatch error: {} (code: {}, unified: {})",
             error_desc,
             api_response.request_status.status_code,
-            api_response.request_status.unified_error_code));
+            unified_code));
     }
 
     let session_data = api_response.session;
@@ -1492,7 +1564,8 @@ pub async fn get_active_sessions(
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        log::warn!("Get sessions failed: {} - {}", status, body);
+        log::error!("Get sessions API request failed with status {}: {}", status, &body[..std::cmp::min(500, body.len())]);
+        log::error!("This may cause session conflict detection to fail. URL: {}", session_url);
         return Ok(vec![]); // Return empty on error, don't fail
     }
 
@@ -1520,11 +1593,22 @@ pub async fn get_active_sessions(
         })?;
 
     if sessions_response.request_status.status_code != 1 {
-        log::warn!("Get sessions API error: {:?}", sessions_response.request_status.status_description);
+        log::error!(
+            "Get sessions API returned error status. Code: {}, Unified: {}, Description: {:?}",
+            sessions_response.request_status.status_code,
+            sessions_response.request_status.unified_error_code,
+            sessions_response.request_status.status_description
+        );
+        log::error!("This may cause session conflict detection to fail.");
         return Ok(vec![]);
     }
 
-    log::info!("Parsed {} sessions from response", sessions_response.sessions.len());
+    log::info!("Parsed {} total sessions from API response", sessions_response.sessions.len());
+    
+    if sessions_response.sessions.is_empty() {
+        log::info!("No sessions found in API response");
+        return Ok(vec![]);
+    }
 
     // Convert to our ActiveSession struct
     // Session status values:
@@ -1535,8 +1619,15 @@ pub async fn get_active_sessions(
     let active_sessions: Vec<ActiveSession> = sessions_response.sessions
         .into_iter()
         .filter(|s| {
-            log::info!("Session {} has status {}", s.session_id, s.status);
-            s.status == 2 || s.status == 3 // Include both ready and running states
+            let is_active = s.status == 2 || s.status == 3;
+            log::info!(
+                "Session {} (app_id: {}) has status {} - {}",
+                s.session_id,
+                s.session_request_data.as_ref().map(|d| d.app_id).unwrap_or(0),
+                s.status,
+                if is_active { "ACTIVE" } else { "INACTIVE" }
+            );
+            is_active // Include both ready and running states
         })
         .map(|s| {
             let app_id = s.session_request_data
@@ -1585,7 +1676,14 @@ pub async fn get_active_sessions(
         })
         .collect();
 
-    log::info!("Found {} active session(s) after filtering", active_sessions.len());
+    log::info!("Returning {} active sessions (status 2 or 3)", active_sessions.len());
+    if active_sessions.is_empty() {
+        log::info!("No active sessions found - user can start a new session");
+    } else {
+        for session in &active_sessions {
+            log::info!("Active session: {} (app: {}, gpu: {:?})", session.session_id, session.app_id, session.gpu_type);
+        }
+    }
     Ok(active_sessions)
 }
 

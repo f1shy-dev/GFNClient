@@ -4058,8 +4058,25 @@ async function launchGame(game: Game) {
     const errorStr = String(error);
     if (errorStr.includes("REGION_NOT_SUPPORTED")) {
       showRegionErrorModal(errorStr, game);
-    } else if (errorStr.includes("SESSION_LIMIT")) {
-      showSessionLimitModal(errorStr, game);
+    } else if (errorStr.includes("SESSION_CONFLICT") || errorStr.includes("SESSION_LIMIT") || errorStr.includes("403")) {
+      // Session conflict detected - try to get active session details
+      console.log("Session conflict/limit detected, checking for active sessions...");
+      try {
+        const activeSessions = await checkActiveSessions();
+        if (activeSessions.length > 0) {
+          // Found active session - show conflict modal with Resume/Terminate options
+          console.log("Found active session, showing conflict modal");
+          showSessionConflictModal(activeSessions[0], game);
+        } else {
+          // No active sessions found but got session limit error
+          // This might happen if the session was just terminated or API is inconsistent
+          console.log("Session limit error but no active sessions found");
+          showSessionLimitModal(errorStr, game);
+        }
+      } catch (checkError) {
+        console.error("Failed to check active sessions after conflict:", checkError);
+        showSessionLimitModal(errorStr, game);
+      }
     } else {
       alert(`Failed to launch game: ${error}`);
     }
